@@ -14,7 +14,9 @@ Commit updates the store, persists when what is saved for the session changed
 exactly the changed fields to the renderer, and refreshes the unread badge
 when `unread` changed. Higher-level entry points (`applyHookUpdate`,
 `handleClaudeExit`, `markRead`) encode the unread/notification policy and end
-in a commit. One deliberate exception: StageMonitor bumps a linked PR's
+in a commit. A session turns unread and notifies when a hook update carries
+`attention`: at once when Claude is blocked, and for a stop once it has settled
+— a prompt or subagent report queued during the turn resumes it right away. One deliberate exception: StageMonitor bumps a linked PR's
 `stageUpdatedAt` in memory when a poll finds no change, skipping
 persist/broadcast.
 
@@ -34,19 +36,32 @@ pinned to github.com whatever host gh defaults to), and the clock is
 injectable — so the whole engine is unit-testable without gh or real timers.
 Writes go through the SessionState commit seam.
 
+### SessionActivity — what a session is doing (`session-activity.ts`)
+
+One per session, pure: takes its hook events in order and returns the status
+they lead to, plus `attention` when the user is wanted. Subagents send their
+events under the main conversation's session id, told apart by `agent_id`; only
+the main conversation's decide the status. A Stop with subagents or workflows
+still running leaves it generating, since their reports will wake Claude up.
+Shells don't hold it back (some never end), nor do teammates (an idle one stays
+listed as running, and wakes the lead without a prompt event). While a request
+waits for the user the status stays 'waiting' until whoever asked moves on:
+`PermissionRequest` names the asker, which the permission `Notification` doesn't.
+
 ### HookServer / HookInstaller — receipt vs installation
 
-- `hook-server.ts` — the HTTP endpoint Claude Code hooks POST to. Maps hook
-  events to status updates and forwards them via callbacks. When `gh pr create`
-  (or the GitHub MCP create-pull-request tool) finishes, it reports the PR from
-  the `PostToolUse` / `PostToolUseFailure` payload (`prsCreatedBy`); on Stop it
-  reads the transcript (`transcript-reader.ts`) only for model and context
-  usage. No settings-file knowledge.
+- `hook-server.ts` — the HTTP endpoint Claude Code hooks POST to. Runs events
+  through the session's `SessionActivity` and forwards the updates via
+  callbacks. When `gh pr create` (or the GitHub MCP create-pull-request tool)
+  finishes, it reports the PR from the `PostToolUse` / `PostToolUseFailure`
+  payload (`prsCreatedBy`); on Stop it reads the transcript
+  (`transcript-reader.ts`) only for model and context usage. No settings-file
+  knowledge.
 - `hook-installer.ts` — writes/removes the Chorus hook entries in a project's
   `.claude/settings.local.json`, preserving user hooks and deduping across
   ports. No HTTP knowledge.
 
-They share only the `HOOK_EVENTS` list.
+They share only `hook-event.ts`: the `HOOK_EVENTS` list and the event's shape.
 
 ### PtyManager (`pty-manager.ts`)
 

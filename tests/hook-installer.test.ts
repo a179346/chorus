@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { HOOK_EVENTS } from "../src/main/hook-event";
 import { HookInstaller } from "../src/main/hook-installer";
 
 const PORT = 45678;
@@ -26,12 +27,7 @@ describe("HookInstaller", () => {
       expect(fs.existsSync(settingsPath)).toBe(true);
 
       const settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
-      expect(settings.hooks).toBeDefined();
-      expect(settings.hooks.Notification).toBeDefined();
-      expect(settings.hooks.UserPromptSubmit).toBeDefined();
-      expect(settings.hooks.Stop).toBeDefined();
-      expect(settings.hooks.PreToolUse).toBeDefined();
-      expect(settings.hooks.SessionStart).toBeDefined();
+      expect(Object.keys(settings.hooks).sort()).toEqual([...HOOK_EVENTS].sort());
     });
 
     it("should include curl command pointing to the correct port", () => {

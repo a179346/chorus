@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { HOOK_EVENTS } from './hook-server';
+import { HOOK_EVENTS } from './hook-event';
 
 /**
  * Owns the on-disk hook configuration in `{cwd}/.claude/settings.local.json`:
