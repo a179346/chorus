@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import fs from "node:fs";
 import http from "node:http";
-import { HookServer, prsCreatedBy, type HookEvent, type HookUpdate } from "../src/main/hook-server";
+import os from "node:os";
+import path from "node:path";
+import type { HookEvent } from "../src/main/hook-event";
+import { HookServer, prsCreatedBy, type HookUpdate } from "../src/main/hook-server";
 import type { PrRef } from "../src/shared/types";
 
 function postHookEvent(
@@ -98,7 +102,7 @@ describe("HookServer", () => {
       await vi.waitFor(() => expect(updates).toHaveLength(1));
       expect(updates[0].update).toEqual({
         status: "waiting",
-        waitingReason: "Claude needs your permission to use Bash",
+        attention: { kind: "blocked", reason: "Claude needs your permission to use Bash" },
       });
     });
 
@@ -202,7 +206,7 @@ describe("HookServer", () => {
     it("should ignore unknown hook events", async () => {
       await postHookEvent(server.getPort(), {
         session_id: "s1",
-        hook_event_name: "SubagentStop",
+        hook_event_name: "PreCompact",
         cwd: "/tmp",
       });
       // Small wait to ensure nothing arrives
@@ -232,6 +236,44 @@ describe("HookServer", () => {
     );
   });
 
+  // ─── Transcript metadata ──────────────────────────────
+
+  describe("transcript metadata", () => {
+    let dir: string;
+
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "chorus-hook-server-test-"));
+    });
+
+    afterEach(() => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("follows a Stop without a status, which may have moved on since", async () => {
+      const transcriptPath = path.join(dir, "t.jsonl");
+      fs.writeFileSync(
+        transcriptPath,
+        JSON.stringify({
+          type: "assistant",
+          message: { model: "claude-haiku-4-5", usage: { input_tokens: 20_000, output_tokens: 10 } },
+        }) + "\n",
+      );
+
+      await postHookEvent(server.getPort(), {
+        session_id: "s1",
+        hook_event_name: "Stop",
+        cwd: "/tmp",
+        transcript_path: transcriptPath,
+      });
+
+      await vi.waitFor(() => expect(updates).toHaveLength(2), { timeout: 2000 });
+      expect(updates[0].update.status).toBe("idle");
+      expect(updates[1].update.model).toBe("claude-haiku-4-5");
+      expect(updates[1].update).not.toHaveProperty("status");
+      expect(updates[1].update).not.toHaveProperty("attention");
+    });
+  });
+
   // ─── Multiple sessions ────────────────────────────────
 
   describe("multiple sessions", () => {
@@ -249,6 +291,22 @@ describe("HookServer", () => {
       await vi.waitFor(() => expect(updates).toHaveLength(2));
       expect(updates[0]).toMatchObject({ sessionId: "s1", update: { status: "thinking" } });
       expect(updates[1]).toMatchObject({ sessionId: "s2", update: { status: "idle" } });
+    });
+
+    it("keeps one session's permission request out of another's status", async () => {
+      await postHookEvent(server.getPort(), {
+        session_id: "s1",
+        hook_event_name: "Notification",
+        cwd: "/tmp",
+        notification_type: "permission_prompt",
+      });
+      await postHookEvent(server.getPort(), {
+        session_id: "s2",
+        hook_event_name: "PreToolUse",
+        cwd: "/tmp",
+      });
+      await vi.waitFor(() => expect(updates).toHaveLength(2));
+      expect(updates[1]).toEqual({ sessionId: "s2", update: { status: "generating" } });
     });
   });
 });

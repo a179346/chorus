@@ -1,6 +1,7 @@
 import type { Session, SessionStateUpdate } from '../shared/types';
 import { SESSION_SYNC_FIELDS, isExitedStatus } from '../shared/types';
 import type { HookUpdate } from './hook-server';
+import type { Attention } from './session-activity';
 
 /**
  * The subset of SessionStore that SessionState needs. SessionStore satisfies
@@ -49,9 +50,14 @@ function changesSavedState(session: Session, updates: Partial<Session>): boolean
   );
 }
 
-function notificationBody(update: HookUpdate): string {
-  if (update.status === 'waiting') return update.waitingReason ?? 'Session needs your input';
-  return 'Session is now Idle';
+/**
+ * How long a stop must last before the user hears of it: a prompt or a
+ * subagent's report queued up during the turn starts the next one right away.
+ */
+const STOP_SETTLE_MS = 1000;
+
+function notificationBody({ kind, reason }: Attention): string {
+  return reason ?? (kind === 'blocked' ? 'Session needs your input' : 'Session is now Idle');
 }
 
 /**
@@ -65,6 +71,8 @@ function notificationBody(update: HookUpdate): string {
  */
 export class SessionState {
   private activeId: string | null = null;
+  /** Stops waiting to settle, by session ID. */
+  private readonly settlingStops = new Map<string, NodeJS.Timeout>();
 
   constructor(
     private readonly store: SessionStoreLike,
@@ -106,35 +114,51 @@ export class SessionState {
 
   /**
    * Reducer for Claude Code hook events: maps the update onto session fields,
-   * derives unread (session finished while not being looked at), and fires a
-   * notification when the user opted in and the window is unfocused.
+   * and calls the user back when the update asks for it.
    */
   applyHookUpdate(sessionId: string, update: HookUpdate): void {
-    const session = this.store.getSession(sessionId);
-    if (!session) return;
+    if (!this.store.getSession(sessionId)) return;
 
-    const updates: Partial<Session> = { status: update.status };
+    const updates: Partial<Session> = {};
+    if (update.status !== undefined) updates.status = update.status;
     if (update.status === 'thinking') updates.hasUserInput = true;
     if (update.model !== undefined) updates.model = update.model;
     if (update.contextUsage !== undefined) updates.contextUsage = update.contextUsage;
     if (update.contextLimit !== undefined) updates.contextLimit = update.contextLimit;
-
-    const becameIdle =
-      (session.status === 'thinking' || session.status === 'generating') &&
-      (update.status === 'idle' || update.status === 'waiting');
-
-    const windowFocused = this.env.isWindowFocused();
-    if (becameIdle && (!windowFocused || sessionId !== this.activeId)) {
-      updates.unread = true;
-    }
-
-    const shouldNotify = session.notifyOnIdle && becameIdle && !windowFocused;
-    const sessionName = session.name;
-
     this.commit(sessionId, updates);
 
-    if (shouldNotify) {
-      this.env.showNotification(sessionId, sessionName, notificationBody(update));
+    if (update.status !== undefined && update.status !== 'idle') this.dropSettlingStop(sessionId);
+
+    const { attention } = update;
+    if (attention?.kind === 'blocked') this.callUser(sessionId, attention);
+    if (attention?.kind === 'stopped') this.callUserOnceSettled(sessionId, attention);
+  }
+
+  private callUserOnceSettled(sessionId: string, attention: Attention): void {
+    this.dropSettlingStop(sessionId);
+    const timer = setTimeout(() => {
+      this.settlingStops.delete(sessionId);
+      if (this.store.getSession(sessionId)?.status === 'idle') this.callUser(sessionId, attention);
+    }, STOP_SETTLE_MS);
+    this.settlingStops.set(sessionId, timer);
+  }
+
+  private dropSettlingStop(sessionId: string): void {
+    clearTimeout(this.settlingStops.get(sessionId));
+    this.settlingStops.delete(sessionId);
+  }
+
+  /** Mark the session unread unless the user is looking at it, and notify if they opted in and are elsewhere. */
+  private callUser(sessionId: string, attention: Attention): void {
+    const session = this.store.getSession(sessionId);
+    if (!session) return;
+
+    const windowFocused = this.env.isWindowFocused();
+    if (!windowFocused || sessionId !== this.activeId) {
+      this.commit(sessionId, { unread: true });
+    }
+    if (session.notifyOnIdle && !windowFocused) {
+      this.env.showNotification(sessionId, session.name, notificationBody(attention));
     }
   }
 

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { SessionState, type SessionStoreLike, type SessionStateEnvironment } from '../src/main/session-state';
 import type { Session } from '../src/shared/types';
 
@@ -131,78 +131,11 @@ describe('SessionState', () => {
       expect(sessions.get('s1')!.hasUserInput).toBe(true);
     });
 
-    it('marks unread when a working session goes idle while unfocused', () => {
+    it('commits metadata alone without touching the status', () => {
       sessions.get('s1')!.status = 'generating';
-      windowFocused = false;
-
-      state.applyHookUpdate('s1', { status: 'idle' });
-
-      expect(sessions.get('s1')!.unread).toBe(true);
-      expect(env.setUnreadCount).toHaveBeenCalledWith(1);
-    });
-
-    it('marks unread when idle arrives for a non-active session even if focused', () => {
-      sessions.set('s2', makeSession({ id: 's2', status: 'thinking' }));
-      state.setActiveSession('s1');
-
-      state.applyHookUpdate('s2', { status: 'idle' });
-
-      expect(sessions.get('s2')!.unread).toBe(true);
-    });
-
-    it('does not mark unread when the active session finishes while focused', () => {
-      sessions.get('s1')!.status = 'thinking';
-      state.setActiveSession('s1');
-
-      state.applyHookUpdate('s1', { status: 'idle' });
-
-      expect(sessions.get('s1')!.unread).toBe(false);
-    });
-
-    it('notifies when notifyOnIdle is set and the window is unfocused', () => {
-      sessions.get('s1')!.status = 'thinking';
-      sessions.get('s1')!.notifyOnIdle = true;
-      windowFocused = false;
-
-      state.applyHookUpdate('s1', { status: 'idle' });
-
-      expect(env.showNotification).toHaveBeenCalledWith('s1', 'Test', 'Session is now Idle');
-    });
-
-    it("uses Claude's waiting reason as the notification body", () => {
-      sessions.get('s1')!.status = 'generating';
-      sessions.get('s1')!.notifyOnIdle = true;
-      windowFocused = false;
-
-      state.applyHookUpdate('s1', {
-        status: 'waiting',
-        waitingReason: 'Claude needs your permission to use Bash',
-      });
-
-      expect(env.showNotification).toHaveBeenCalledWith(
-        's1',
-        'Test',
-        'Claude needs your permission to use Bash',
-      );
-    });
-
-    it('does not notify a waiting session whose bell is off', () => {
-      sessions.get('s1')!.status = 'generating';
-      windowFocused = false;
-
-      state.applyHookUpdate('s1', { status: 'waiting', waitingReason: 'x' });
-
-      expect(env.showNotification).not.toHaveBeenCalled();
-      expect(sessions.get('s1')!.unread).toBe(true);
-    });
-
-    it('does not notify when the window is focused', () => {
-      sessions.get('s1')!.status = 'thinking';
-      sessions.get('s1')!.notifyOnIdle = true;
-
-      state.applyHookUpdate('s1', { status: 'idle' });
-
-      expect(env.showNotification).not.toHaveBeenCalled();
+      state.applyHookUpdate('s1', { model: 'claude-opus-4-6' });
+      expect(sessions.get('s1')!.status).toBe('generating');
+      expect(env.broadcast).toHaveBeenCalledWith({ sessionId: 's1', model: 'claude-opus-4-6' });
     });
 
     it('passes model and context metadata through to the commit', () => {
@@ -225,6 +158,153 @@ describe('SessionState', () => {
     it('ignores updates for unknown sessions', () => {
       expect(() => state.applyHookUpdate('missing', { status: 'idle' })).not.toThrow();
       expect(env.broadcast).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('calling the user back', () => {
+    const STOPPED = { status: 'idle', attention: { kind: 'stopped' } } as const;
+    const BLOCKED = {
+      status: 'waiting',
+      attention: { kind: 'blocked', reason: 'Claude needs your permission to use Bash' },
+    } as const;
+    const SETTLE_MS = 1000;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      sessions.get('s1')!.status = 'generating';
+      sessions.get('s1')!.notifyOnIdle = true;
+      windowFocused = false;
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('notifies and marks unread once a stop has settled', () => {
+      state.applyHookUpdate('s1', STOPPED);
+      expect(sessions.get('s1')!.status).toBe('idle');
+      expect(env.showNotification).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(SETTLE_MS);
+      expect(env.showNotification).toHaveBeenCalledExactlyOnceWith('s1', 'Test', 'Session is now Idle');
+      expect(sessions.get('s1')!.unread).toBe(true);
+      expect(env.setUnreadCount).toHaveBeenCalledWith(1);
+    });
+
+    it('stays quiet about a stop the session resumes from right away', () => {
+      state.applyHookUpdate('s1', STOPPED);
+      state.applyHookUpdate('s1', { status: 'thinking' });
+      vi.advanceTimersByTime(SETTLE_MS * 2);
+
+      expect(env.showNotification).not.toHaveBeenCalled();
+      expect(sessions.get('s1')!.unread).toBe(false);
+    });
+
+    it('notifies once for a stop that follows a resumed one within the settle time', () => {
+      state.applyHookUpdate('s1', STOPPED);
+      state.applyHookUpdate('s1', { status: 'thinking' });
+      vi.advanceTimersByTime(SETTLE_MS / 2);
+      state.applyHookUpdate('s1', STOPPED);
+      vi.advanceTimersByTime(SETTLE_MS * 2);
+
+      expect(env.showNotification).toHaveBeenCalledTimes(1);
+    });
+
+    it('notifies of a stop whose transcript metadata arrives before it settles', () => {
+      state.applyHookUpdate('s1', STOPPED);
+      state.applyHookUpdate('s1', { contextUsage: 42 });
+      vi.advanceTimersByTime(SETTLE_MS);
+
+      expect(env.showNotification).toHaveBeenCalledTimes(1);
+    });
+
+    it('stays quiet when claude exits before its stop settles', () => {
+      state.applyHookUpdate('s1', STOPPED);
+      state.handleClaudeExit('s1', 0);
+      vi.advanceTimersByTime(SETTLE_MS);
+
+      expect(env.showNotification).not.toHaveBeenCalled();
+    });
+
+    it('stays quiet when the session is removed before its stop settles', () => {
+      state.applyHookUpdate('s1', STOPPED);
+      sessions.delete('s1');
+
+      expect(() => vi.advanceTimersByTime(SETTLE_MS)).not.toThrow();
+      expect(env.showNotification).not.toHaveBeenCalled();
+    });
+
+    it('stays quiet about a stop the user comes back to see before it settles', () => {
+      state.setActiveSession('s1');
+      state.applyHookUpdate('s1', STOPPED);
+      windowFocused = true;
+      vi.advanceTimersByTime(SETTLE_MS);
+
+      expect(env.showNotification).not.toHaveBeenCalled();
+      expect(sessions.get('s1')!.unread).toBe(false);
+    });
+
+    it('says why Claude stopped when an error ended its turn', () => {
+      state.applyHookUpdate('s1', {
+        status: 'idle',
+        attention: { kind: 'stopped', reason: 'API Error: Rate limit reached' },
+      });
+      vi.advanceTimersByTime(SETTLE_MS);
+
+      expect(env.showNotification).toHaveBeenCalledWith('s1', 'Test', 'API Error: Rate limit reached');
+    });
+
+    it('notifies of a blocked session at once, in Claude\'s words', () => {
+      state.applyHookUpdate('s1', BLOCKED);
+
+      expect(env.showNotification).toHaveBeenCalledWith('s1', 'Test', 'Claude needs your permission to use Bash');
+      expect(sessions.get('s1')!.unread).toBe(true);
+    });
+
+    it('notifies of a blocked session that was idle (a background agent asks)', () => {
+      sessions.get('s1')!.status = 'idle';
+      state.applyHookUpdate('s1', BLOCKED);
+
+      expect(env.showNotification).toHaveBeenCalledTimes(1);
+    });
+
+    it('replaces a stop that has not settled with the request that follows it', () => {
+      state.applyHookUpdate('s1', STOPPED);
+      state.applyHookUpdate('s1', BLOCKED);
+      vi.advanceTimersByTime(SETTLE_MS);
+
+      expect(env.showNotification).toHaveBeenCalledTimes(1);
+    });
+
+    it('has a default body for a request without a reason', () => {
+      state.applyHookUpdate('s1', { status: 'waiting', attention: { kind: 'blocked' } });
+      expect(env.showNotification).toHaveBeenCalledWith('s1', 'Test', 'Session needs your input');
+    });
+
+    it('only marks unread when the bell is off', () => {
+      sessions.get('s1')!.notifyOnIdle = false;
+      state.applyHookUpdate('s1', BLOCKED);
+
+      expect(env.showNotification).not.toHaveBeenCalled();
+      expect(sessions.get('s1')!.unread).toBe(true);
+    });
+
+    it('only marks unread a session in the background of a focused window', () => {
+      windowFocused = true;
+      sessions.set('s2', makeSession({ id: 's2' }));
+      state.setActiveSession('s2');
+      state.applyHookUpdate('s1', BLOCKED);
+
+      expect(env.showNotification).not.toHaveBeenCalled();
+      expect(sessions.get('s1')!.unread).toBe(true);
+    });
+
+    it('does nothing more for a status that asks for no attention', () => {
+      state.applyHookUpdate('s1', { status: 'idle' });
+      vi.advanceTimersByTime(SETTLE_MS);
+
+      expect(env.showNotification).not.toHaveBeenCalled();
+      expect(sessions.get('s1')!.unread).toBe(false);
     });
   });
 

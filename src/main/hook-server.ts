@@ -2,62 +2,21 @@ import http from 'node:http';
 
 import type { PrRef, SessionStatus } from '../shared/types';
 import { findPrUrls } from '../shared/pr-ref';
+import { isHookEvent, type HookEvent } from './hook-event';
+import { SessionActivity, type Attention } from './session-activity';
 import { readTranscriptMetadata } from './transcript-reader';
 
-export interface HookEvent {
-  session_id: string;
-  hook_event_name: string;
-  cwd: string;
-  transcript_path?: string;
-  model?: string;
-  tool_name?: string;
-  tool_input?: unknown;
-  /** PostToolUse: what the tool returned; Bash's has `stdout`. */
-  tool_response?: unknown;
-  /** PostToolUseFailure: why the tool failed, as a string. */
-  error?: unknown;
-  message?: string;
-  notification_type?: string;
-  source?: string;
-  reason?: string;
-  stop_hook_active?: boolean;
-  response_text?: string;
-  prompt?: string;
-}
+/** How long Claude Code gets to flush the transcript after a Stop. */
+const TRANSCRIPT_FLUSH_MS = 500;
 
-/** Maps Claude Code hook events to Chorus session statuses. */
-const HOOK_STATUS_MAP: Record<string, SessionStatus> = {
-  Notification: 'waiting',
-  UserPromptSubmit: 'thinking',
-  Stop: 'idle',
-  PreToolUse: 'generating',
-  // A tool finishing (or failing) after a permission prompt is the only
-  // signal that the user approved it — without it the session would read
-  // 'waiting' until the next tool call or Stop.
-  PostToolUse: 'generating',
-  PostToolUseFailure: 'generating',
-  SessionStart: 'idle',
-};
-
-/**
- * Notification types where Claude is blocked until the user responds. The
- * rest (idle_prompt, auth_success) are informational and leave status alone.
- */
-const BLOCKING_NOTIFICATION_TYPES: ReadonlySet<string> = new Set([
-  'permission_prompt',
-  'elicitation_dialog',
-]);
-
-/** The hook events Chorus subscribes to. HookInstaller writes these into settings files. */
-export const HOOK_EVENTS = Object.keys(HOOK_STATUS_MAP);
-
+/** What a hook event says about its session. Absent fields stay as they are. */
 export interface HookUpdate {
-  status: SessionStatus;
+  status?: SessionStatus;
+  /** Set when the event is a reason to call the user back. */
+  attention?: Attention;
   model?: string | null;
   contextUsage?: number | null;
   contextLimit?: number | null;
-  /** Claude's own description of what it is blocked on; set only with 'waiting'. */
-  waitingReason?: string;
 }
 
 // ─── PR creation ─────────────────────────────────────────
@@ -111,21 +70,7 @@ export function prsCreatedBy(event: HookEvent): PrRef[] {
 
 // ─── Server ──────────────────────────────────────────────
 
-/** Whether a POSTed body has the fields every hook event carries. */
-function isHookEvent(body: unknown): body is HookEvent {
-  return (
-    typeof body === 'object' &&
-    body !== null &&
-    'session_id' in body &&
-    typeof body.session_id === 'string' &&
-    'hook_event_name' in body &&
-    typeof body.hook_event_name === 'string' &&
-    'cwd' in body &&
-    typeof body.cwd === 'string'
-  );
-}
-
-export type HookStatusCallback = (sessionId: string, update: HookUpdate) => void;
+export type HookUpdateCallback = (sessionId: string, update: HookUpdate) => void;
 export type PrsDetectedCallback = (sessionId: string, prs: PrRef[]) => void;
 /** Returns the previously detected context limit for a session, or null. */
 export type GetContextLimitCallback = (sessionId: string) => number | null;
@@ -133,14 +78,16 @@ export type GetContextLimitCallback = (sessionId: string) => number | null;
 export class HookServer {
   private server: http.Server | null = null;
   private port = 0;
-  private callback: HookStatusCallback;
+  private callback: HookUpdateCallback;
   private prCallback: PrsDetectedCallback | null = null;
   private getContextLimit: GetContextLimitCallback | null = null;
   /** Maps session ID -> transcript path. */
   private transcriptPaths: Map<string, string> = new Map();
+  /** Maps session ID -> what its claude is doing. */
+  private activities: Map<string, SessionActivity> = new Map();
 
   constructor(
-    callback: HookStatusCallback,
+    callback: HookUpdateCallback,
     prCallback?: PrsDetectedCallback,
     getContextLimit?: GetContextLimitCallback,
   ) {
@@ -204,60 +151,51 @@ export class HookServer {
     }
     if (!isHookEvent(event)) return;
 
-    const status = HOOK_STATUS_MAP[event.hook_event_name];
-    if (!status) return;
-
     // Track transcript path from any event that provides it
     if (event.transcript_path) {
       this.transcriptPaths.set(event.session_id, event.transcript_path);
     }
 
-    if (event.hook_event_name === 'Notification') {
-      if (!BLOCKING_NOTIFICATION_TYPES.has(event.notification_type ?? '')) return;
-      this.callback(event.session_id, { status, waitingReason: event.message });
-      return;
-    }
+    const update: HookUpdate = { ...this.activityOf(event.session_id).apply(event) };
+    if (event.hook_event_name === 'SessionStart' && event.model) update.model = event.model;
+    if (Object.keys(update).length > 0) this.callback(event.session_id, update);
 
-    // On SessionStart, emit model from the event directly
-    if (event.hook_event_name === 'SessionStart' && event.model) {
-      this.callback(event.session_id, { status, model: event.model });
-      return;
-    }
-
-    // On Stop, read transcript for updated model + context usage
-    if (event.hook_event_name === 'Stop') {
-      // Emit status immediately so UI updates fast
-      this.callback(event.session_id, { status });
-
-      // Wait briefly for Claude Code to flush the transcript before reading it
-      const transcriptPath = this.transcriptPaths.get(event.session_id);
-      if (transcriptPath) {
-        const sessionId = event.session_id;
-        const prevLimit = this.getContextLimit?.(sessionId) ?? null;
-        new Promise((r) => setTimeout(r, 500))
-          .then(() => readTranscriptMetadata(transcriptPath, prevLimit))
-          .then((meta) => {
-            if (meta.model || meta.contextUsage !== null || meta.contextLimit !== null) {
-              this.callback(sessionId, {
-                status,
-                model: meta.model ?? undefined,
-                contextUsage: meta.contextUsage ?? undefined,
-                contextLimit: meta.contextLimit ?? undefined,
-              });
-            }
-          })
-          .catch(() => {
-            // Ignore transcript read failures
-          });
-      }
-      return;
-    }
-
-    this.callback(event.session_id, { status });
+    if (event.hook_event_name === 'Stop') this.reportTranscriptMetadata(event.session_id);
 
     const createdPrs = prsCreatedBy(event);
     if (createdPrs.length > 0 && this.prCallback) {
       this.prCallback(event.session_id, createdPrs);
     }
+  }
+
+  private activityOf(sessionId: string): SessionActivity {
+    let activity = this.activities.get(sessionId);
+    if (!activity) {
+      activity = new SessionActivity();
+      this.activities.set(sessionId, activity);
+    }
+    return activity;
+  }
+
+  /** Report the model and context usage of the turn that just ended, once they are in the transcript. */
+  private reportTranscriptMetadata(sessionId: string): void {
+    const transcriptPath = this.transcriptPaths.get(sessionId);
+    if (!transcriptPath) return;
+
+    const prevLimit = this.getContextLimit?.(sessionId) ?? null;
+    new Promise((r) => setTimeout(r, TRANSCRIPT_FLUSH_MS))
+      .then(() => readTranscriptMetadata(transcriptPath, prevLimit))
+      .then((meta) => {
+        if (meta.model || meta.contextUsage !== null || meta.contextLimit !== null) {
+          this.callback(sessionId, {
+            model: meta.model ?? undefined,
+            contextUsage: meta.contextUsage ?? undefined,
+            contextLimit: meta.contextLimit ?? undefined,
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore transcript read failures
+      });
   }
 }
