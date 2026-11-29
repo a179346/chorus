@@ -72,6 +72,10 @@ function resizePty(kind: TerminalKind, sessionId: string, cols: number, rows: nu
   void invoke(KIND_CHANNELS[kind].resize, { sessionId, cols, rows });
 }
 
+function openInBrowser(url: string): void {
+  void invoke(IpcChannels.SHELL_OPEN_EXTERNAL, { url });
+}
+
 /**
  * Force xterm to recompute the DOM viewport's scroll-area height and
  * scrollTop from the internal buffer. Writes that arrive while a terminal is
@@ -117,6 +121,8 @@ function preload(
   if (existing) return existing;
 
   const terminal = new Terminal({
+    // Without this, xterm opens OSC 8 hyperlinks with window.open()
+    linkHandler: { activate: (_event, uri) => openInBrowser(uri) },
     allowProposedApi: true,
     cursorBlink: true,
     cursorStyle: 'bar',
@@ -130,11 +136,7 @@ function preload(
 
   const fitAddon = new FitAddon();
   terminal.loadAddon(fitAddon);
-  terminal.loadAddon(
-    new WebLinksAddon((_event, url) => {
-      void invoke(IpcChannels.SHELL_OPEN_EXTERNAL, { url });
-    }),
-  );
+  terminal.loadAddon(new WebLinksAddon((_event, url) => openInBrowser(url)));
   const searchAddon = new SearchAddon();
   terminal.loadAddon(searchAddon);
 

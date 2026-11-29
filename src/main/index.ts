@@ -501,6 +501,10 @@ function createWindow(): void {
 
   ptyManager.setMainWindow(mainWindow);
 
+  // External links go through SHELL_OPEN_EXTERNAL; a window.open() would become
+  // a Chorus window that has none of the user's browser logins.
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+
   if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
     mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
   } else {
